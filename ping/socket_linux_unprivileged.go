@@ -19,10 +19,28 @@ import (
 	"golang.org/x/net/ipv6"
 )
 
+const maxUnprivilegedConnMappings = 1024
+
 type unprivilegedSocket struct {
 	conn        *net.UDPConn
 	writeAccess sync.Mutex
 	lastTTL     int
+	lastUsed    time.Time
+	done        chan struct{}
+	closeOnce   sync.Once
+}
+
+// close ends the socket's response goroutine, including a send blocked on a
+// reader that stopped reading, and closes its socket.
+func (s *unprivilegedSocket) close() {
+	s.closeOnce.Do(func() {
+		if s.done != nil {
+			close(s.done)
+		}
+		if s.conn != nil {
+			_ = s.conn.Close()
+		}
+	})
 }
 
 type UnprivilegedConn struct {
@@ -35,6 +53,7 @@ type UnprivilegedConn struct {
 	readDeadline  pipe.Deadline
 	mappingAccess sync.Mutex
 	mapping       map[uint16]*unprivilegedSocket
+	onBeforeSend  func()
 }
 
 type unprivilegedResponse struct {
@@ -113,8 +132,11 @@ func (c *UnprivilegedConn) WriteTo(b []byte, destination netip.Addr, ttl int) (n
 		c.mappingAccess.Unlock()
 		return 0, err
 	}
+	now := time.Now()
+	c.pruneExpiredMappingsLocked(now)
 	sock, loaded := c.mapping[identifier]
 	if !loaded {
+		c.evictOldestMappingLocked()
 		unspecAddr := netip.IPv4Unspecified()
 		if c.destination.Is6() {
 			unspecAddr = netip.IPv6Unspecified()
@@ -126,11 +148,15 @@ func (c *UnprivilegedConn) WriteTo(b []byte, destination netip.Addr, ttl int) (n
 			return 0, err
 		}
 		sock = &unprivilegedSocket{
-			conn:    packetConn.(*net.UDPConn),
-			lastTTL: -1,
+			conn:     packetConn.(*net.UDPConn),
+			lastTTL:  -1,
+			lastUsed: now,
+			done:     make(chan struct{}),
 		}
 		c.mapping[identifier] = sock
 		go c.fetchResponse(sock, identifier)
+	} else {
+		sock.lastUsed = now
 	}
 	c.mappingAccess.Unlock()
 
@@ -156,6 +182,38 @@ func (c *UnprivilegedConn) WriteTo(b []byte, destination netip.Addr, ttl int) (n
 		c.removeConn(sock, identifier)
 	}
 	return n, err
+}
+
+func (c *UnprivilegedConn) pruneExpiredMappingsLocked(now time.Time) {
+	if c.idleTimeout <= 0 {
+		return
+	}
+	for identifier, sock := range c.mapping {
+		if now.Sub(sock.lastUsed) > c.idleTimeout {
+			delete(c.mapping, identifier)
+			sock.close()
+		}
+	}
+}
+
+func (c *UnprivilegedConn) evictOldestMappingLocked() {
+	for len(c.mapping) >= maxUnprivilegedConnMappings {
+		var (
+			oldestIdentifier uint16
+			oldestSock       *unprivilegedSocket
+		)
+		for identifier, sock := range c.mapping {
+			if oldestSock == nil || sock.lastUsed.Before(oldestSock.lastUsed) {
+				oldestIdentifier = identifier
+				oldestSock = sock
+			}
+		}
+		if oldestSock == nil {
+			return
+		}
+		delete(c.mapping, oldestIdentifier)
+		oldestSock.close()
+	}
 }
 
 func (c *UnprivilegedConn) fetchResponse(sock *unprivilegedSocket, identifier uint16) {
@@ -187,13 +245,41 @@ func (c *UnprivilegedConn) fetchResponse(sock *unprivilegedSocket, identifier ui
 				icmpHdr.SetIdent(identifier)
 			}
 		}
+		if c.onBeforeSend != nil {
+			c.onBeforeSend()
+		}
+		var (
+			sendTimer   *time.Timer
+			sendTimeout <-chan time.Time
+		)
+		if c.idleTimeout > 0 {
+			sendTimer = time.NewTimer(c.idleTimeout)
+			sendTimeout = sendTimer.C
+		}
 		select {
 		case c.receiveChan <- &unprivilegedResponse{
 			Buffer: buffer,
 			Cmsg:   cmsgBuffer,
 			Addr:   addr.Addr(),
 		}:
+			if sendTimer != nil {
+				sendTimer.Stop()
+			}
+		case <-sendTimeout:
+			buffer.Release()
+			cmsgBuffer.Release()
+			return
 		case <-c.ctx.Done():
+			if sendTimer != nil {
+				sendTimer.Stop()
+			}
+			buffer.Release()
+			cmsgBuffer.Release()
+			return
+		case <-sock.done:
+			if sendTimer != nil {
+				sendTimer.Stop()
+			}
 			buffer.Release()
 			cmsgBuffer.Release()
 			return
@@ -208,7 +294,7 @@ func (c *UnprivilegedConn) removeConn(sock *unprivilegedSocket, identifier uint1
 		delete(c.mapping, identifier)
 	}
 	c.mappingAccess.Unlock()
-	_ = sock.conn.Close()
+	sock.close()
 }
 
 func (c *UnprivilegedConn) Close() error {
@@ -216,7 +302,7 @@ func (c *UnprivilegedConn) Close() error {
 	defer c.mappingAccess.Unlock()
 	c.cancel()
 	for _, sock := range c.mapping {
-		_ = sock.conn.Close()
+		sock.close()
 	}
 	clear(c.mapping)
 	return nil

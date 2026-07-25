@@ -159,6 +159,12 @@ func (s *redirectServer) loopIn() {
 			s.logger.Error("process redirect connection from ", source, ": invalid connection: ", err)
 			continue
 		}
+		if isDirectRedirectConnection(conn.LocalAddr(), destination) {
+			_ = conn.SetLinger(0)
+			_ = conn.Close()
+			s.logger.Warn("reject direct connection to redirect listener from ", source)
+			continue
+		}
 		destAddr := M.SocksaddrFromNetIP(destination).Unwrap()
 		if s.dnsServer6.IsValid() && destAddr.Port == 53 && source.Addr.Is6() && source.Addr.IsLinkLocalUnicast() {
 			destAddr = M.SocksaddrFrom(s.dnsServer6, 53)

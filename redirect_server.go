@@ -83,7 +83,7 @@ func NewRedirectServer(
 	}
 }
 
-func (s *RedirectServer) Start() error {
+func (s *RedirectServer) initDNS() error {
 	if s.tunOptions != nil && s.tunOptions.DNSModeOrDefault() == DNSModeHijack {
 		s.hijackDNS = len(s.tunOptions.DNSAddress) == 0
 		if !s.useNFTables {
@@ -103,19 +103,23 @@ func (s *RedirectServer) Start() error {
 			s.dnsServer6 = inet6DNS[0]
 		}
 	}
+	return nil
+}
+
+func (s *RedirectServer) listenConfig() net.ListenConfig {
 	var listenConfig net.ListenConfig
 	// listenConfig.KeepAlive = C.TCPKeepAliveInitial
 	listenConfig.KeepAlive = 10 * time.Minute
 	if s.transparent && !s.externalTransparent {
 		listenConfig.Control = redirectTransparentControl(s.listenMark)
 	}
-	listener, err := listenConfig.Listen(s.ctx, M.NetworkFromNetAddr("tcp", s.listenAddress), M.SocksaddrFrom(s.listenAddress, 0).String())
-	if err != nil {
-		return err
-	}
-	s.listener = listener.(*net.TCPListener)
+	return listenConfig
+}
+
+func (s *RedirectServer) startWithListener(tcpListener *net.TCPListener, listenConfig net.ListenConfig) error {
+	s.listener = tcpListener
 	if s.dnsServer6.IsValid() {
-		err = s.listenPacket(listenConfig)
+		err := s.listenPacket(listenConfig)
 		if err != nil {
 			if !s.transparent {
 				s.listener.Close()
@@ -136,7 +140,7 @@ func (s *RedirectServer) Start() error {
 				Filtering: NATFilteringAddressAndPortDependent,
 				Logger:    s.logger,
 			})
-			err = s.udpNat.Start()
+			err := s.udpNat.Start()
 			if err != nil {
 				s.closePacket()
 				s.listener.Close()
@@ -147,6 +151,31 @@ func (s *RedirectServer) Start() error {
 	}
 	go s.loopIn()
 	return nil
+}
+
+func (s *RedirectServer) Start() error {
+	err := s.initDNS()
+	if err != nil {
+		return err
+	}
+	listenConfig := s.listenConfig()
+	listener, err := listenConfig.Listen(s.ctx, M.NetworkFromNetAddr("tcp", s.listenAddress), M.SocksaddrFrom(s.listenAddress, 0).String())
+	if err != nil {
+		return err
+	}
+	return s.startWithListener(listener.(*net.TCPListener), listenConfig)
+}
+
+// StartWithListener takes ownership of an already listening TCP socket. This lets
+// a privileged process create the socket without moving connection handling out
+// of the process running the redirect server. If initialization fails, listener
+// is closed before returning the error.
+func (s *RedirectServer) StartWithListener(listener *net.TCPListener) error {
+	if err := s.initDNS(); err != nil {
+		_ = listener.Close()
+		return err
+	}
+	return s.startWithListener(listener, s.listenConfig())
 }
 
 func redirectTransparentControl(mark uint32) control.Func {
@@ -246,6 +275,8 @@ func (s *RedirectServer) loopIn() {
 			return
 		}
 		retryDelay = 0
+		// FileListener cannot preserve the ListenConfig across an FD handoff.
+		_ = conn.SetKeepAliveConfig(net.KeepAliveConfig{Enable: true, Idle: 10 * time.Minute})
 		source := M.SocksaddrFromNet(conn.RemoteAddr()).Unwrap()
 		var destination M.Socksaddr
 		if s.transparent && !source.IsIPv4() {

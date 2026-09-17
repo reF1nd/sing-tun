@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"net"
 	"net/netip"
+	"runtime"
 	"slices"
 
 	"github.com/sagernet/netlink"
@@ -30,7 +31,9 @@ func (r *autoRedirect) setupRedirectRoutes(addresses routeAddresses) error {
 	r.redirectRoutesActive = false
 	r.cleanupRedirectRoutesLocked()
 	r.cleanupStaleRouteRules(redirectRouteRulePriority, 0)
-	if r.tproxyEnabled() {
+	if runtime.GOOS == "android" {
+		r.cleanupAndroidTProxyRouteRules()
+	} else if r.tproxyEnabled() {
 		r.cleanupStaleRouteRules(redirectRouteRulePriority, r.tproxyMark)
 	}
 	r.redirectRouteTableIndex = chooseRouteTableIndex(r.tunOptions.IPRoute2TableIndex, r.tproxyRouteTableIndex)
@@ -462,6 +465,133 @@ func (r *autoRedirect) cleanupStaleRouteRules(priority int, mark uint32) {
 			flushRouteTable(staleRule.Table)
 			staleRule.MarkSet = staleRule.Mark != 0
 			_ = netlink.RuleDel(staleRule)
+		}
+	}
+}
+
+func isPlainLookupRule(rule netlink.Rule) bool {
+	return rule.Table > 0 &&
+		!rule.Src.IsValid() &&
+		!rule.Dst.IsValid() &&
+		!rule.Invert &&
+		rule.Tos == 0 &&
+		rule.TunID == 0 &&
+		rule.Goto < 0 &&
+		rule.Flow < 0 &&
+		rule.OifName == "" &&
+		rule.SuppressIfgroup < 0 &&
+		rule.SuppressPrefixlen < 0 &&
+		rule.IPProto == 0 &&
+		rule.Sport == nil &&
+		rule.Dport == nil &&
+		rule.UIDRange == nil
+}
+
+// ruleDelMatches reports whether a kernel RTM_DELRULE request built from
+// deleteRule (matching Priority, Table, Mark, Mask, and non-empty IifName)
+// would match existing. Because Linux fib_rules.c:rule_find omits unchecked
+// attributes (including Invert and extra selectors) as wildcards, an earlier
+// kept rule matched here would be deleted instead of the intended target rule.
+func ruleDelMatches(deleteRule *netlink.Rule, existing netlink.Rule) bool {
+	if existing.Priority != deleteRule.Priority ||
+		existing.Table != deleteRule.Table ||
+		existing.Mark != deleteRule.Mark ||
+		existing.Mask != deleteRule.Mask {
+		return false
+	}
+	if deleteRule.IifName != "" && existing.IifName != deleteRule.IifName {
+		return false
+	}
+	return true
+}
+
+func isLegacyAndroidTProxyRoute(route netlink.Route, loopbackIndex int) bool {
+	if route.Type != unix.RTN_LOCAL ||
+		(route.Scope != netlink.SCOPE_HOST && route.Scope != netlink.SCOPE_UNIVERSE) ||
+		route.LinkIndex != loopbackIndex {
+		return false
+	}
+	if route.Dst == nil {
+		return true
+	}
+	ones, bits := route.Dst.Mask.Size()
+	return ones == 0 && bits == 128 && route.Dst.IP.Equal(net.IPv6zero)
+}
+
+func (r *autoRedirect) cleanupAndroidTProxyRouteRules() {
+	if runtime.GOOS != "android" {
+		return
+	}
+	const (
+		legacyTProxyMark   = 0x0c000000
+		legacyV1TProxyMask = 0x1c000000
+		legacyV2TProxyMask = 0x0c800000
+	)
+	currentTProxyMark, _, currentTProxyMask := r.androidTProxyMarkAndMask()
+	loopbackLink, err := netlink.LinkByName("lo")
+	if err != nil {
+		return
+	}
+	loopbackIndex := loopbackLink.Attrs().Index
+	rules, err := netlink.RuleListFiltered(unix.AF_INET6,
+		&netlink.Rule{Priority: redirectRouteRulePriority},
+		netlink.RT_FILTER_PRIORITY)
+	if err != nil {
+		return
+	}
+	var keptRules []netlink.Rule
+	for index := range rules {
+		staleRule := rules[index]
+		isLegacyTProxy := staleRule.Mark == legacyTProxyMark &&
+			(staleRule.Mask == legacyV1TProxyMask || staleRule.Mask == legacyV2TProxyMask)
+		isCurrentTProxy := currentTProxyMark != 0 &&
+			staleRule.Mark == currentTProxyMark &&
+			staleRule.Mask == int(int32(currentTProxyMask))
+		if !isPlainLookupRule(staleRule) ||
+			staleRule.IifName != "" ||
+			staleRule.Table <= 255 ||
+			(!isLegacyTProxy && !isCurrentTProxy) {
+			keptRules = append(keptRules, staleRule)
+			continue
+		}
+		routes, routeErr := netlink.RouteListFiltered(unix.AF_INET6, &netlink.Route{Table: staleRule.Table}, netlink.RT_FILTER_TABLE)
+		if routeErr != nil {
+			keptRules = append(keptRules, staleRule)
+			continue
+		}
+		var tproxyRoutes []netlink.Route
+		for _, route := range routes {
+			if isLegacyAndroidTProxyRoute(route, loopbackIndex) {
+				tproxyRoutes = append(tproxyRoutes, route)
+			}
+		}
+		if len(tproxyRoutes) == 0 {
+			keptRules = append(keptRules, staleRule)
+			continue
+		}
+		deleteRule := netlink.NewRule()
+		deleteRule.Family = unix.AF_INET6
+		deleteRule.Priority = redirectRouteRulePriority
+		deleteRule.Mark = staleRule.Mark
+		deleteRule.MarkSet = true
+		deleteRule.Mask = staleRule.Mask
+		deleteRule.Table = staleRule.Table
+		if slices.ContainsFunc(keptRules, func(existing netlink.Rule) bool {
+			return ruleDelMatches(deleteRule, existing)
+		}) {
+			r.logger.Warn("skip deleting stale android tproxy rule shadowed by earlier rule: ", staleRule)
+			keptRules = append(keptRules, staleRule)
+			continue
+		}
+		if delErr := netlink.RuleDel(deleteRule); delErr != nil {
+			keptRules = append(keptRules, staleRule)
+			continue
+		}
+		for _, route := range tproxyRoutes {
+			if route.Dst == nil {
+				route.Dst = defaultDestination(unix.AF_INET6)
+			}
+			_ = netlink.RouteDel(&route)
 		}
 	}
 }

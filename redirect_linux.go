@@ -72,6 +72,7 @@ type autoRedirect struct {
 	androidVPNServiceRulesActive bool
 	androidIngressDiscardValues  map[netip.Addr][8]byte
 	androidUIDOwnerInterfaces    map[uint32]uint32
+	androidTetheringOffload      *androidTetheringOffload
 	dockerFirewallMonitor        *nftables.Monitor
 	dockerFirewallDone           chan struct{}
 	outputMarkMask               uint32
@@ -259,12 +260,21 @@ func (r *autoRedirect) Start() error {
 		return E.Cause(err, "setup iptables")
 	}
 	r.enableForwarding()
+	// Android tethering can forward packets before either CLI or VpnService
+	// redirect rules see them. Only manage filters in the redirect namespace.
+	if r.androidVPNService || (runtime.GOOS == "android" && r.enableIPv6 && r.tunOptions.NetNs == "") {
+		r.androidTetheringOffload = newAndroidTetheringOffload(r.tunOptions, r.enableIPv6, r.logger)
+	}
 	r.registerNetworkCallback(func() {
 		updateErr := r.updateIPTablesNetwork()
 		if updateErr != nil {
 			r.logger.Error(updateErr)
 		}
 	})
+	// Subscribe first so a netd change during the initial dump is revisited.
+	if err = r.updateAndroidTetheringOffload(); err != nil {
+		return E.Errors(E.Cause(err, "setup IPv6 tethering offload compatibility"), r.Close())
+	}
 	return nil
 }
 
@@ -518,6 +528,7 @@ func (r *autoRedirect) updateIPTablesNetwork() error {
 	}
 	var vpnServiceErr error
 	var bypassErr error
+	tetheringErr := r.updateAndroidTetheringOffload()
 	if r.androidVPNService {
 		vpnServiceErr = r.updateAndroidVPNServiceRules()
 		if vpnServiceErr != nil {
@@ -528,7 +539,7 @@ func (r *autoRedirect) updateIPTablesNetwork() error {
 			bypassErr = E.Cause(bypassErr, "update bypass route")
 		}
 	}
-	return E.Errors(err, routeErr, vpnServiceErr, bypassErr)
+	return E.Errors(err, routeErr, vpnServiceErr, bypassErr, tetheringErr)
 }
 
 func (r *autoRedirect) Close() error {
@@ -555,6 +566,7 @@ func (r *autoRedirect) Close() error {
 			r.cleanupBypassRoute()
 			r.cleanupAndroidVPNServiceRules()
 		}
+		err = E.Errors(err, r.cleanupAndroidTetheringOffload())
 	}
 	if r.nfqueueHandler != nil {
 		r.nfqueueHandler.Close()
@@ -610,10 +622,12 @@ func (r *autoRedirect) redirectPort() uint16 {
 // netd (server/RouteController.cpp) identifies a network's route table as
 // ifindex + ROUTE_TABLE_OFFSET_FROM_INDEX, selects VPN traffic with the
 // secure (fwmark 0x0/0x20000) and bypassable (fwmark 0x0/0x30000) uid range
-// rules, the local network with a rule matching fwmark 0x0/0x10000, and the
-// default network with a rule matching fwmark 0x0/0xffff without a uid range.
+// rules, local networks with rules at RULE_PRIORITY_LOCAL_NETWORK matching
+// fwmark 0x0/0x10000, and the default network with a rule matching fwmark
+// 0x0/0xffff without a uid range.
 const (
 	androidRouteTableOffsetFromIndex = 1000
+	androidLocalNetworkRulePriority  = 20000
 	androidExplicitSelectMask        = 0x10000
 	androidSecureVPNMask             = 0x20000
 	androidBypassableVPNMask         = 0x30000
@@ -631,6 +645,43 @@ func autoRedirectOutputMarkMask(inputMark uint32, outputMark uint32, resetMark u
 	return mask
 }
 
+func androidTProxyMarkFor(inputMark uint32, outputMark uint32, resetMark uint32, tunFlowMark uint32) uint32 {
+	androidMarkMask := inputMark | outputMark | resetMark
+	freeBits := ^uint32(androidReservedMarkMask)
+	for bit := uint32(1); bit != 0; bit <<= 1 {
+		if freeBits&bit != 0 && androidMarkMask&bit == 0 {
+			return bit
+		}
+	}
+	for candidate := freeBits; candidate != 0; candidate = (candidate - 1) & freeBits {
+		if candidate != inputMark && candidate != outputMark && candidate != resetMark && candidate != tunFlowMark {
+			return candidate
+		}
+	}
+	return 0
+}
+
+func (r *autoRedirect) androidTProxyMarkAndMask() (uint32, uint32, uint32) {
+	inputMark := r.tunOptions.AutoRedirectInputMark
+	outputMark := r.tunOptions.AutoRedirectOutputMark
+	resetMark := r.tunOptions.AutoRedirectResetMark
+	baseMask := inputMark | outputMark | resetMark
+	tunFlowMark := r.tunFlowMark
+	if tunFlowMark == 0 {
+		tunFlowMark = inputMark | outputMark
+		if tunFlowMark == inputMark {
+			tunFlowMark &^= outputMark
+		} else if tunFlowMark == outputMark {
+			tunFlowMark &^= inputMark
+		}
+	}
+	tproxyMark := r.tproxyMark
+	if tproxyMark == 0 {
+		tproxyMark = androidTProxyMarkFor(inputMark, outputMark, resetMark, tunFlowMark)
+	}
+	return tproxyMark, baseMask, baseMask | tproxyMark
+}
+
 func (r *autoRedirect) configureMarks(enableTProxy bool) {
 	inputMark := r.tunOptions.AutoRedirectInputMark
 	outputMark := r.tunOptions.AutoRedirectOutputMark
@@ -646,21 +697,7 @@ func (r *autoRedirect) configureMarks(enableTProxy bool) {
 	if runtime.GOOS == "android" {
 		androidMarkMask := inputMark | outputMark | resetMark
 		if enableTProxy {
-			freeBits := ^uint32(androidReservedMarkMask)
-			for bit := uint32(1); bit != 0; bit <<= 1 {
-				if freeBits&bit != 0 && androidMarkMask&bit == 0 {
-					tproxyMark = bit
-					break
-				}
-			}
-			if tproxyMark == 0 {
-				for candidate := freeBits; candidate != 0; candidate = (candidate - 1) & freeBits {
-					if candidate != inputMark && candidate != outputMark && candidate != resetMark && candidate != tunFlowMark {
-						tproxyMark = candidate
-						break
-					}
-				}
-			}
+			tproxyMark = androidTProxyMarkFor(inputMark, outputMark, resetMark, tunFlowMark)
 			androidMarkMask |= tproxyMark
 			ctMarkMask |= tproxyMark
 		}

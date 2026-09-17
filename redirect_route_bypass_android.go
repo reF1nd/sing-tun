@@ -19,9 +19,7 @@ func (r *autoRedirect) setupBypassRoute(addresses routeAddresses) {
 	r.bypassRouteAccess.Lock()
 	defer r.bypassRouteAccess.Unlock()
 	priority := r.androidVPNServiceRulePriority()
-	r.cleanupStaleRouteRules(priority, 0)
-	r.cleanupStaleRouteRules(priority+1, 0)
-	r.cleanupStaleRouteRules(priority+2, 0)
+	r.cleanupStaleBypassRouteRules(priority)
 	r.bypassRouteTableIndex = chooseRouteTableIndex(r.tunOptions.IPRoute2TableIndex, r.redirectRouteTableIndex, r.tproxyRouteTableIndex)
 	r.bypassAddresses = addresses
 	err := r.rebuildBypassRouteLocked()
@@ -73,6 +71,72 @@ func (r *autoRedirect) cleanupBypassRouteLocked() {
 		}
 	}
 	flushRouteTable(r.bypassRouteTableIndex)
+}
+
+func isManagedBypassRouteRule(rule netlink.Rule) bool {
+	if rule.Table <= 255 ||
+		rule.Mark != 0 ||
+		rule.Mask != -1 ||
+		rule.IifName != "" ||
+		rule.OifName != "" ||
+		rule.Src.IsValid() ||
+		rule.Dst.IsValid() ||
+		rule.Tos != 0 ||
+		rule.TunID != 0 ||
+		rule.Goto >= 0 ||
+		rule.Flow >= 0 ||
+		rule.SuppressIfgroup >= 0 ||
+		rule.SuppressPrefixlen >= 0 ||
+		rule.IPProto != 0 ||
+		rule.Sport != nil ||
+		rule.UIDRange != nil {
+		return false
+	}
+	if !rule.Invert {
+		return rule.Dport == nil
+	}
+	return rule.Dport != nil && rule.Dport.Start == 53 && rule.Dport.End == 53
+}
+
+func (r *autoRedirect) cleanupStaleBypassRouteRules(basePriority int) {
+	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
+		allRules, err := netlink.RuleList(family)
+		if err != nil {
+			continue
+		}
+		sharedTables := make(map[int]bool)
+		var candidates []netlink.Rule
+		for index := range allRules {
+			rule := allRules[index]
+			if rule.Priority >= basePriority && rule.Priority <= basePriority+2 && isManagedBypassRouteRule(rule) {
+				candidates = append(candidates, rule)
+				continue
+			}
+			if rule.Table > 0 {
+				sharedTables[rule.Table] = true
+			}
+		}
+		deletedTables := make(map[int]bool)
+		failedTables := make(map[int]bool)
+		for index := range candidates {
+			staleRule := candidates[index]
+			if sharedTables[staleRule.Table] {
+				r.logger.Warn("skip deleting stale bypass rule sharing table with another rule: ", staleRule)
+				continue
+			}
+			staleRule.MarkSet = false
+			if delErr := netlink.RuleDel(&staleRule); delErr != nil {
+				failedTables[staleRule.Table] = true
+				continue
+			}
+			deletedTables[staleRule.Table] = true
+		}
+		for table := range deletedTables {
+			if !failedTables[table] {
+				flushRouteTableFamily(table, family)
+			}
+		}
+	}
 }
 
 func (r *autoRedirect) rebuildBypassRouteLocked() error {
@@ -206,57 +270,7 @@ func (r *autoRedirect) reconcileBypassRoutesLocked(family int, desired []netlink
 	if err != nil {
 		return 0, E.Cause(err, "list bypass routes")
 	}
-	desiredByDestination := make(map[string]*netlink.Route, len(desired))
-	for index := range desired {
-		desiredByDestination[desired[index].Dst.String()] = &desired[index]
-	}
-	matched := make(map[string]bool, len(desired))
-	var changed int
-	for index := range current {
-		currentRoute := &current[index]
-		if currentRoute.Dst == nil {
-			currentRoute.Dst = defaultDestination(family)
-		}
-		destination := currentRoute.Dst.String()
-		desiredRoute, exists := desiredByDestination[destination]
-		if exists && bypassRouteEquals(currentRoute, desiredRoute) {
-			matched[destination] = true
-			continue
-		}
-		// RouteReplace only overwrites a route with the same metric; a
-		// current route with another metric would survive alongside it.
-		if !exists || currentRoute.Priority != desiredRoute.Priority {
-			_ = netlink.RouteDel(currentRoute)
-			changed++
-		}
-	}
-	for index := range desired {
-		desiredRoute := &desired[index]
-		if matched[desiredRoute.Dst.String()] {
-			continue
-		}
-		err = netlink.RouteReplace(desiredRoute)
-		if err != nil {
-			return changed, E.Cause(err, "add bypass route ", desiredRoute.Dst)
-		}
-		changed++
-	}
-	return changed, nil
-}
-
-func bypassRouteEquals(left *netlink.Route, right *netlink.Route) bool {
-	return left.LinkIndex == right.LinkIndex &&
-		left.Scope == right.Scope &&
-		left.Priority == right.Priority &&
-		left.Gw.Equal(right.Gw) &&
-		routeSourceEquals(left.Src, right.Src)
-}
-
-func routeSourceEquals(left *net.IPNet, right *net.IPNet) bool {
-	if left == nil || right == nil {
-		return left == right
-	}
-	return left.IP.Equal(right.IP) && slices.Equal(left.Mask, right.Mask)
+	return reconcileBypassRoutes(family, current, desired, netlink.RouteDel, netlink.RouteReplace)
 }
 
 func (r *autoRedirect) bypassRouteRule(family int) *netlink.Rule {
@@ -279,7 +293,7 @@ func (r *autoRedirect) bypassRouteRule(family int) *netlink.Rule {
 }
 
 func (r *autoRedirect) bypassRouteSources(family int, ruleList []netlink.Rule) []netlink.Route {
-	tables := discoverAndroidVPNServiceTables(ruleList)
+	tables := discoverAndroidVPNServiceTables(ruleList, r.tunOptions.Name)
 	sourceTables := slices.Concat(tables.localNetwork, tables.physical)
 	var specificRoutes []netlink.Route
 	var defaultRoutes []netlink.Route

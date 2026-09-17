@@ -697,13 +697,17 @@ func (r *autoRedirect) setupIPTablesForFamily(family *iptablesFamily) error {
 		if !r.shouldSkipOutputChain() {
 			outputTProxy := r.iptablesChain(family, iptablesTableMangle, r.tableName+"-output-tproxy")
 			outputTProxy.add("-m", "conntrack", "--ctdir", "REPLY", "-j", "RETURN")
-			// Under VpnService the app's own sockets carry the protectedFromVpn bit instead of
-			// the routing mark, so netd routes them past the tun.
-			outputTProxy.addVPNServiceGate()
 			outputTProxy.add("-m", "mark", "--mark", resetPacketMark, "-j", "RETURN")
+			// Restore the TPROXY mark for tracked original-direction packets before the
+			// VpnService interface gate: with net.ipv6.fwmark_reflect=1, kernel-generated
+			// RST and TIME_WAIT ACK responses reflect the listener's protected mark and
+			// initially route to the physical interface instead of the tun.
 			outputTProxy.add("-m", "connmark", "--mark", tproxyConnMark, "-m", "conntrack", "--ctdir", "ORIGINAL",
 				"-j", "MARK", "--set-xmark", tproxyPacketMark)
 			outputTProxy.add("-m", "mark", "--mark", tproxyPacketMark, "-j", "RETURN")
+			// Under VpnService the app's own sockets carry the protectedFromVpn bit instead of
+			// the routing mark, so netd routes them past the tun.
+			outputTProxy.addVPNServiceGate()
 			outputTProxy.add("-m", "conntrack", "!", "--ctstate", "NEW,RELATED", "-j", "RETURN")
 			r.iptablesAddExcludeRules(outputTProxy, iptablesHookOutput, iptablesKindNAT, dnsHijack)
 			outputTProxy.add("-j", "MARK", "--set-xmark", tproxyPacketMark)

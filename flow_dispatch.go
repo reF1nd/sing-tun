@@ -208,6 +208,9 @@ func (d *ForwardDispatcher) Dispatch(packet []byte) bool {
 	if !ok || parsed.fragment || !parsed.hasFlow {
 		return false
 	}
+	if isICMPProtocol(parsed.protocol) && !parsed.isICMPEchoRequest() {
+		return false
+	}
 	d.access.RLock()
 	if d.returnPath.closed.Load() {
 		d.access.RUnlock()
@@ -858,6 +861,9 @@ func (r *forwardReturn) classifyReturn(raw []byte, natList []*portNAT, revMap ma
 		}
 		return returnPass
 	}
+	if isICMPProtocol(parsed.protocol) && !parsed.isICMPEchoReply() {
+		return returnPass
+	}
 	flow := findReverseFlow(natList, revMap, parsed.flowKey())
 	if flow == nil {
 		return returnPass
@@ -900,6 +906,9 @@ func returnICMPError(natList []*portNAT, revMap map[netip.Addr]*portNAT, parsed 
 	}
 	embedded, parsedInner := parseEmbedded(inner)
 	if !parsedInner {
+		return false
+	}
+	if isICMPProtocol(embedded.protocol) && !embedded.icmpEchoRequest {
 		return false
 	}
 	flow := findReverseFlow(natList, revMap, embedded.flowKey().reversed())

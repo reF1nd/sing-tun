@@ -202,6 +202,38 @@ func (p *forwardPacket) parseTransport(payload []byte) {
 	}
 }
 
+func (p *forwardPacket) isICMPEchoRequest() bool {
+	if !p.hasFlow {
+		return false
+	}
+	switch p.protocol {
+	case uint8(header.ICMPv4ProtocolNumber):
+		return p.ipVersion == 4 && len(p.transport) >= header.ICMPv4MinimumSize &&
+			header.ICMPv4Type(p.icmpType) == header.ICMPv4Echo && header.ICMPv4(p.transport).Code() == 0
+	case uint8(header.ICMPv6ProtocolNumber):
+		return p.ipVersion == 6 && len(p.transport) >= header.ICMPv6MinimumSize &&
+			header.ICMPv6Type(p.icmpType) == header.ICMPv6EchoRequest && header.ICMPv6(p.transport).Code() == 0
+	default:
+		return false
+	}
+}
+
+func (p *forwardPacket) isICMPEchoReply() bool {
+	if !p.hasFlow {
+		return false
+	}
+	switch p.protocol {
+	case uint8(header.ICMPv4ProtocolNumber):
+		return p.ipVersion == 4 && len(p.transport) >= header.ICMPv4MinimumSize &&
+			header.ICMPv4Type(p.icmpType) == header.ICMPv4EchoReply && header.ICMPv4(p.transport).Code() == 0
+	case uint8(header.ICMPv6ProtocolNumber):
+		return p.ipVersion == 6 && len(p.transport) >= header.ICMPv6MinimumSize &&
+			header.ICMPv6Type(p.icmpType) == header.ICMPv6EchoReply && header.ICMPv6(p.transport).Code() == 0
+	default:
+		return false
+	}
+}
+
 func (p *forwardPacket) isICMPError() bool {
 	switch p.protocol {
 	case uint8(header.ICMPv4ProtocolNumber):
@@ -234,11 +266,12 @@ func (p *forwardPacket) icmpErrorInner() ([]byte, bool) {
 }
 
 type embeddedPacket struct {
-	network     header.Network
-	payload     []byte
-	protocol    uint8
-	source      netip.AddrPort
-	destination netip.AddrPort
+	network         header.Network
+	payload         []byte
+	protocol        uint8
+	source          netip.AddrPort
+	destination     netip.AddrPort
+	icmpEchoRequest bool
 }
 
 func (p *embeddedPacket) flowKey() flowKey {
@@ -295,16 +328,22 @@ func parseEmbeddedTransport(network header.Network, payload []byte, protocol uin
 		if len(payload) < header.ICMPv4MinimumSize {
 			return embeddedPacket{}, false
 		}
-		identifier := header.ICMPv4(payload).Ident()
+		_, isIPv4 := network.(header.IPv4)
+		icmpHdr := header.ICMPv4(payload)
+		identifier := icmpHdr.Ident()
 		embedded.source = netip.AddrPortFrom(source, identifier)
 		embedded.destination = netip.AddrPortFrom(destination, identifier)
+		embedded.icmpEchoRequest = isIPv4 && icmpHdr.Type() == header.ICMPv4Echo && icmpHdr.Code() == 0
 	case uint8(header.ICMPv6ProtocolNumber):
 		if len(payload) < header.ICMPv6MinimumSize {
 			return embeddedPacket{}, false
 		}
-		identifier := header.ICMPv6(payload).Ident()
+		_, isIPv6 := network.(header.IPv6)
+		icmpHdr := header.ICMPv6(payload)
+		identifier := icmpHdr.Ident()
 		embedded.source = netip.AddrPortFrom(source, identifier)
 		embedded.destination = netip.AddrPortFrom(destination, identifier)
+		embedded.icmpEchoRequest = isIPv6 && icmpHdr.Type() == header.ICMPv6EchoRequest && icmpHdr.Code() == 0
 	default:
 		return embeddedPacket{}, false
 	}

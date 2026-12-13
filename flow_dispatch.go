@@ -184,6 +184,7 @@ type heldPacket struct {
 	packet          []byte
 	transportLength int
 	meta            ForwardFrameMeta
+	fragmentEntry   *fragmentEntry
 }
 
 type flowJudgement struct {
@@ -331,7 +332,12 @@ func (s *ForwardStage) dispatch(packet []byte, parsed *forwardPacket, meta *Forw
 	if parsed.fragment && parsed.fragmentInfo.offset != 0 {
 		return s.dispatchFragment(packet, parsed, meta)
 	}
-	if !parsed.hasFlow {
+	if !parsed.hasFlow || (isICMPProtocol(parsed.protocol) && !parsed.isICMPEchoRequest()) {
+		if parsed.fragment && parsed.fragmentInfo.more {
+			s.access.Lock()
+			s.fragments.resolve(parsed.fragmentKey(), parsed.fragmentInfo, nil, nil, nil, s.dispatcher.now())
+			s.access.Unlock()
+		}
 		return false
 	}
 	key := parsed.flowKey()
@@ -347,16 +353,16 @@ func (s *ForwardStage) dispatch(packet []byte, parsed *forwardPacket, meta *Forw
 			if remove {
 				s.removeEntry(key, entry, FlowCloseReset)
 			}
-			if parsed.fragment {
-				s.resolveFragments(parsed, key, handled, now)
+			if parsed.fragment && parsed.fragmentInfo.more {
+				s.resolveFragments(parsed, key, handled, nil, now)
 			}
 			return handled
 		}
 	}
 	judgement, judging := s.judging[key]
 	if judging {
-		if len(judgement.packets) < flowHoldPerFlow && s.hold(judgement, packet, parsed, meta) && parsed.fragment {
-			s.fragments.pend(parsed.fragmentKey(), parsed.fragmentInfo, now)
+		if len(judgement.packets) < flowHoldPerFlow && s.hold(judgement, packet, parsed, meta) && parsed.fragment && parsed.fragmentInfo.more {
+			judgement.packets[len(judgement.packets)-1].fragmentEntry = s.fragments.pend(parsed.fragmentKey(), parsed.fragmentInfo, now)
 		}
 		return true
 	}
@@ -368,8 +374,8 @@ func (s *ForwardStage) dispatch(packet []byte, parsed *forwardPacket, meta *Forw
 	if !s.hold(judgement, packet, parsed, meta) {
 		return true
 	}
-	if parsed.fragment {
-		s.fragments.pend(parsed.fragmentKey(), parsed.fragmentInfo, now)
+	if parsed.fragment && parsed.fragmentInfo.more {
+		judgement.packets[len(judgement.packets)-1].fragmentEntry = s.fragments.pend(parsed.fragmentKey(), parsed.fragmentInfo, now)
 	}
 	s.judging[key] = judgement
 	var firstPacket []byte
@@ -397,7 +403,7 @@ func (s *ForwardStage) dispatchFragment(packet []byte, parsed *forwardPacket, me
 	return true
 }
 
-func (s *ForwardStage) resolveFragments(parsed *forwardPacket, key flowKey, handled bool, now int64) []heldPacket {
+func (s *ForwardStage) resolveFragments(parsed *forwardPacket, key flowKey, handled bool, expected *fragmentEntry, now int64) []heldPacket {
 	var (
 		flow *forwardFlow
 		rule *rewriteRule
@@ -407,7 +413,7 @@ func (s *ForwardStage) resolveFragments(parsed *forwardPacket, key flowKey, hand
 		flow = entry.flow
 		rule = &flow.forwardRule
 	}
-	held := s.fragments.resolve(parsed.fragmentKey(), parsed.fragmentInfo, flow, rule, now)
+	held := s.fragments.resolve(parsed.fragmentKey(), parsed.fragmentInfo, expected, flow, rule, now)
 	if flow == nil {
 		if handled {
 			return nil
@@ -516,8 +522,8 @@ func (s *ForwardStage) installJudged(judgement *flowJudgement, next int, now int
 		if !handled {
 			*unhandled = append(*unhandled, *held)
 		}
-		if parsed.fragment {
-			*unhandled = append(*unhandled, s.resolveFragments(&parsed, judgement.key, handled, now)...)
+		if parsed.fragment && parsed.fragmentInfo.more && held.fragmentEntry != nil {
+			*unhandled = append(*unhandled, s.resolveFragments(&parsed, judgement.key, handled, held.fragmentEntry, now)...)
 		}
 	}
 	delete(s.judging, judgement.key)
@@ -1433,6 +1439,9 @@ func (s *ForwardStage) ReturnParsed(packet []byte, meta ForwardFrameMeta, parsed
 }
 
 func (r *portReturn) matchReverse(parsed *forwardPacket) (*forwardFlow, *rewriteRule) {
+	if isICMPProtocol(parsed.protocol) && !parsed.isICMPEchoReply() {
+		return nil, nil
+	}
 	key := parsed.flowKey()
 	flow := r.nat.lookup(key)
 	if flow != nil {
@@ -1457,7 +1466,7 @@ func (r *portReturn) returnICMPError(parsed *forwardPacket) *forwardFlow {
 		return nil
 	}
 	embedded, parsedInner := parseEmbedded(inner)
-	if !parsedInner {
+	if !parsedInner || (isICMPProtocol(embedded.protocol) && !embedded.icmpEchoRequest) {
 		return nil
 	}
 	flow := r.nat.lookup(embedded.flowKey().reversed())

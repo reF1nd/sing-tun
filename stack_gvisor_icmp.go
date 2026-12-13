@@ -399,6 +399,9 @@ func (f *ICMPForwarder) returnPacket(packet []byte) bool {
 		var key icmpFlowKey
 		switch icmpHdr.Type() {
 		case header.ICMPv4EchoReply:
+			if icmpHdr.Code() != 0 {
+				return false
+			}
 			key = icmpFlowKey{
 				source:      AddrFromAddress(ipHdr.DestinationAddress()),
 				destination: AddrFromAddress(ipHdr.SourceAddress()),
@@ -418,6 +421,9 @@ func (f *ICMPForwarder) returnPacket(packet []byte) bool {
 				return false
 			}
 			innerICMPHdr := header.ICMPv4(inner[innerHeaderLength:])
+			if innerICMPHdr.Type() != header.ICMPv4Echo || innerICMPHdr.Code() != 0 {
+				return false
+			}
 			key = icmpFlowKey{
 				source:      AddrFromAddress(innerIPHdr.SourceAddress()),
 				destination: AddrFromAddress(innerIPHdr.DestinationAddress()),
@@ -440,7 +446,7 @@ func (f *ICMPForwarder) returnPacket(packet []byte) bool {
 			return false
 		}
 		icmpHdr := header.ICMPv6(ipHdr.Payload())
-		if icmpHdr.Type() != header.ICMPv6EchoReply {
+		if icmpHdr.Type() != header.ICMPv6EchoReply || icmpHdr.Code() != 0 {
 			return false
 		}
 		key := icmpFlowKey{

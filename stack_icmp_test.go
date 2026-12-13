@@ -296,6 +296,14 @@ func TestLocalDNSServerAddresses(t *testing.T) {
 }
 
 func buildICMPv4EchoPacket(source netip.Addr, destination netip.Addr) []byte {
+	return buildICMPv4PacketWithType(source, destination, header.ICMPv4Echo, 0, 1, 1)
+}
+
+func buildICMPv4EchoReplyPacket(source netip.Addr, destination netip.Addr) []byte {
+	return buildICMPv4PacketWithType(source, destination, header.ICMPv4EchoReply, 0, 1, 1)
+}
+
+func buildICMPv4PacketWithType(source netip.Addr, destination netip.Addr, icmpType header.ICMPv4Type, code header.ICMPv4Code, ident uint16, seq uint16) []byte {
 	packet := make([]byte, header.IPv4MinimumSize+header.ICMPv4MinimumSize)
 	ipHdr := header.IPv4(packet)
 	ipHdr.Encode(&header.IPv4Fields{
@@ -306,15 +314,24 @@ func buildICMPv4EchoPacket(source netip.Addr, destination netip.Addr) []byte {
 		TTL:         64,
 	})
 	icmpHdr := header.ICMPv4(ipHdr.Payload())
-	icmpHdr.SetType(header.ICMPv4Echo)
-	icmpHdr.SetIdent(1)
-	icmpHdr.SetSequence(1)
+	icmpHdr.SetType(icmpType)
+	icmpHdr.SetCode(code)
+	icmpHdr.SetIdent(ident)
+	icmpHdr.SetSequence(seq)
 	icmpHdr.SetChecksum(header.ICMPv4Checksum(icmpHdr, 0))
 	ipHdr.SetChecksum(^ipHdr.CalculateChecksum())
 	return packet
 }
 
 func buildICMPv6EchoPacket(source netip.Addr, destination netip.Addr) []byte {
+	return buildICMPv6PacketWithType(source, destination, header.ICMPv6EchoRequest, 0, 1, 1)
+}
+
+func buildICMPv6EchoReplyPacket(source netip.Addr, destination netip.Addr) []byte {
+	return buildICMPv6PacketWithType(source, destination, header.ICMPv6EchoReply, 0, 1, 1)
+}
+
+func buildICMPv6PacketWithType(source netip.Addr, destination netip.Addr, icmpType header.ICMPv6Type, code header.ICMPv6Code, ident uint16, seq uint16) []byte {
 	packet := make([]byte, header.IPv6MinimumSize+header.ICMPv6MinimumSize)
 	ipHdr := header.IPv6(packet)
 	ipHdr.Encode(&header.IPv6Fields{
@@ -325,9 +342,10 @@ func buildICMPv6EchoPacket(source netip.Addr, destination netip.Addr) []byte {
 		DstAddr:           destination,
 	})
 	icmpHdr := header.ICMPv6(ipHdr.Payload())
-	icmpHdr.SetType(header.ICMPv6EchoRequest)
-	icmpHdr.SetIdent(1)
-	icmpHdr.SetSequence(1)
+	icmpHdr.SetType(icmpType)
+	icmpHdr.SetCode(code)
+	icmpHdr.SetIdent(ident)
+	icmpHdr.SetSequence(seq)
 	icmpHdr.SetChecksum(header.ICMPv6Checksum(header.ICMPv6ChecksumParams{
 		Header: icmpHdr,
 		Src:    source.AsSlice(),
@@ -390,9 +408,10 @@ func (p *returnTestPort) WritePackets(packets [][]byte) error {
 	return nil
 }
 
-// Return paths run before local echo replies: an echo request that belongs to
+// Return paths run before local echo handling: an echo reply that belongs to
 // a forwarded flow is relayed to the flow owner even when it is addressed to a
-// local TUN address.
+// local TUN address, while an echo request with the same key is not stolen by
+// the reverse mapping and is answered locally.
 func TestLocalICMPEchoAfterReturnPaths(t *testing.T) {
 	prefix := netip.MustParsePrefix("172.18.0.1/29")
 	local := prefix.Addr()
@@ -435,20 +454,34 @@ func TestLocalICMPEchoAfterReturnPaths(t *testing.T) {
 		engine.dispatchStage.Flush()
 	}
 
+	// An echo reply matching the forwarded flow must be relayed via the return path.
+	process(buildICMPv4EchoReplyPacket(remote, local))
+	require.Empty(t, platformIO.packets, "echo reply of a forwarded flow was answered locally")
+	require.Len(t, ownerWriteback.packets, 1)
+
+	// An echo request with the same key must not match the reverse mapping and must be answered locally.
 	process(buildICMPv4EchoPacket(remote, local))
-	require.Empty(t, platformIO.packets, "echo request of a forwarded flow was answered locally")
+	require.Len(t, platformIO.packets, 1)
 	require.Len(t, ownerWriteback.packets, 1)
 
 	process(buildICMPv4EchoPacket(other, local))
-	require.Len(t, platformIO.packets, 1)
+	require.Len(t, platformIO.packets, 2)
 	require.Len(t, ownerWriteback.packets, 1)
 	require.Zero(t, handler.judged.Load())
 }
 
 func buildFragmentedICMPv4EchoPackets(source netip.Addr, destination netip.Addr, id uint16, payload []byte) [][]byte {
+	return buildFragmentedICMPv4PacketsWithType(source, destination, header.ICMPv4Echo, id, payload)
+}
+
+func buildFragmentedICMPv4EchoReplyPackets(source netip.Addr, destination netip.Addr, id uint16, payload []byte) [][]byte {
+	return buildFragmentedICMPv4PacketsWithType(source, destination, header.ICMPv4EchoReply, id, payload)
+}
+
+func buildFragmentedICMPv4PacketsWithType(source netip.Addr, destination netip.Addr, icmpType header.ICMPv4Type, id uint16, payload []byte) [][]byte {
 	full := make([]byte, header.ICMPv4MinimumSize+len(payload))
 	icmpHdr := header.ICMPv4(full)
-	icmpHdr.SetType(header.ICMPv4Echo)
+	icmpHdr.SetType(icmpType)
 	icmpHdr.SetIdent(1)
 	icmpHdr.SetSequence(1)
 	copy(full[header.ICMPv4MinimumSize:], payload)
@@ -656,7 +689,7 @@ func TestLocalICMPEchoFragmented(t *testing.T) {
 	platformIO := &localICMPTestIO{}
 	engine := newGoEngine(stack, platformIO, 1)
 	engine.dispatchStage = stackDispatcher.NewStage(nil, func() {})
-	for _, frag := range buildFragmentedICMPv4EchoPackets(remote, local, 0x303, payload) {
+	for _, frag := range buildFragmentedICMPv4EchoReplyPackets(remote, local, 0x303, payload) {
 		buffer := buf.NewSize(32 + len(frag))
 		buffer.Resize(32, len(frag))
 		copy(buffer.Bytes(), frag)
@@ -665,6 +698,20 @@ func TestLocalICMPEchoFragmented(t *testing.T) {
 		buffer.Release()
 	}
 	require.Empty(t, platformIO.packets)
+	require.Len(t, ownerWriteback.packets, 2)
+	require.Zero(t, handler.judged.Load())
+
+	// A fragmented echo request with the same key must not match the reverse mapping
+	// and must instead be reassembled and answered locally.
+	for _, frag := range buildFragmentedICMPv4EchoPackets(remote, local, 0x304, payload) {
+		buffer := buf.NewSize(32 + len(frag))
+		buffer.Resize(32, len(frag))
+		copy(buffer.Bytes(), frag)
+		engine.processFrame(&goFrame{buffer: buffer})
+		engine.dispatchStage.Flush()
+		buffer.Release()
+	}
+	require.Len(t, platformIO.packets, 1)
 	require.Len(t, ownerWriteback.packets, 2)
 	require.Zero(t, handler.judged.Load())
 }

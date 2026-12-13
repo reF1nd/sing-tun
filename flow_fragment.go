@@ -95,23 +95,31 @@ func (t *fragmentTable) reset() {
 	t.held = 0
 }
 
-func (t *fragmentTable) pend(key fragmentKey, info fragmentInfo, now int64) {
+func (t *fragmentTable) pend(key fragmentKey, info fragmentInfo, now int64) *fragmentEntry {
 	if !info.more {
-		return
+		return nil
 	}
 	entry := t.load(key, now)
+	if entry != nil && !entry.pending {
+		t.remove(key, entry)
+		entry = nil
+	}
 	if entry == nil {
 		entry = t.create(key, now)
 		if entry == nil {
-			return
+			return nil
 		}
 	}
 	entry.pending = true
 	entry.observe(info)
+	return entry
 }
 
-func (t *fragmentTable) resolve(key fragmentKey, info fragmentInfo, flow *forwardFlow, rule *rewriteRule, now int64) []heldPacket {
+func (t *fragmentTable) resolve(key fragmentKey, info fragmentInfo, expected *fragmentEntry, flow *forwardFlow, rule *rewriteRule, now int64) []heldPacket {
 	entry := t.load(key, now)
+	if expected != nil && entry != expected {
+		return nil
+	}
 	if flow == nil {
 		if entry == nil {
 			return nil
@@ -174,9 +182,11 @@ func (r *portReturn) classifyFragment(parsed *forwardPacket, now int64) (returnD
 		if parsed.hasFlow {
 			flow, rule = r.matchReverse(parsed)
 		}
-		r.fragmentAccess.Lock()
-		r.fragments.resolve(key, parsed.fragmentInfo, flow, rule, now)
-		r.fragmentAccess.Unlock()
+		if parsed.fragmentInfo.more {
+			r.fragmentAccess.Lock()
+			r.fragments.resolve(key, parsed.fragmentInfo, nil, flow, rule, now)
+			r.fragmentAccess.Unlock()
+		}
 		if flow == nil {
 			return returnPass, nil, nil
 		}

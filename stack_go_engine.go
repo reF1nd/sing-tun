@@ -1136,6 +1136,9 @@ func (e *goEngine) expireReassemblyTick(now int64) {
 }
 
 func (e *goEngine) answerEcho(packet []byte, parsed *forwardPacket) {
+	if !parsed.isICMPEchoRequest() {
+		return
+	}
 	switch parsed.protocol {
 	case uint8(header.ICMPv4ProtocolNumber):
 		if len(parsed.transport) < header.ICMPv4MinimumSize {

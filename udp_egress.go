@@ -26,6 +26,7 @@ type UDPEgressPoolOptions struct {
 	InterfaceMonitor DefaultInterfaceMonitor
 	ExcludeInterface string
 	IsExempt         func() bool
+	OnMemberCreated  func(conn *net.UDPConn) (cleanup func(), err error)
 }
 
 type UDPEgressPool struct {
@@ -36,6 +37,7 @@ type UDPEgressPool struct {
 	interfaceMonitor     DefaultInterfaceMonitor
 	excludeInterface     string
 	isExempt             func() bool
+	onMemberCreated      func(conn *net.UDPConn) (cleanup func(), err error)
 	access               sync.Mutex
 	port                 uint16
 	anchorInterfaceIndex int
@@ -54,8 +56,19 @@ type udpEgressSpec struct {
 }
 
 type udpEgressMember struct {
-	prefix netip.Prefix
-	conn   *net.UDPConn
+	prefix    netip.Prefix
+	conn      *net.UDPConn
+	cleanup   func()
+	closeOnce sync.Once
+}
+
+func (m *udpEgressMember) close() {
+	m.closeOnce.Do(func() {
+		if m.cleanup != nil {
+			m.cleanup()
+		}
+		_ = m.conn.Close()
+	})
 }
 
 type udpEgressPacket struct {
@@ -72,6 +85,7 @@ func NewUDPEgressPool(options UDPEgressPoolOptions) *UDPEgressPool {
 		interfaceMonitor:     options.InterfaceMonitor,
 		excludeInterface:     options.ExcludeInterface,
 		isExempt:             options.IsExempt,
+		onMemberCreated:      options.OnMemberCreated,
 		anchorInterfaceIndex: -1,
 		members:              make(map[udpEgressSpec]*udpEgressMember),
 		packetChan:           make(chan udpEgressPacket, 128),
@@ -82,7 +96,7 @@ func (p *UDPEgressPool) Close() {
 	p.SetEgressPort(0)
 	p.access.Lock()
 	defer p.access.Unlock()
-	if p.finderElement != nil {
+	if p.finderElement != nil && p.interfaceFinder != nil {
 		p.interfaceFinder.UnregisterInterfaceUpdateCallback(p.finderElement)
 		p.finderElement = nil
 	}
@@ -102,7 +116,7 @@ func (p *UDPEgressPool) SetEgressPort(port uint16) bool {
 	p.state.Store(nil)
 	for spec, member := range p.members {
 		delete(p.members, spec)
-		member.conn.Close()
+		member.close()
 	}
 	p.memberReaders.Wait()
 	for {
@@ -115,13 +129,15 @@ func (p *UDPEgressPool) SetEgressPort(port uint16) bool {
 	}
 drained:
 	p.anchorInterfaceIndex = -1
-	if port == 0 {
+	if port == 0 || p.interfaceFinder == nil {
 		return false
 	}
 	p.port = port
-	defaultInterface := p.interfaceMonitor.DefaultInterface()
-	if defaultInterface != nil {
-		p.anchorInterfaceIndex = defaultInterface.Index
+	if p.interfaceMonitor != nil {
+		defaultInterface := p.interfaceMonitor.DefaultInterface()
+		if defaultInterface != nil {
+			p.anchorInterfaceIndex = defaultInterface.Index
+		}
 	}
 	p.receiveDone = make(chan struct{})
 	if p.finderElement == nil {
@@ -171,12 +187,27 @@ func (p *UDPEgressPool) ReceiveEgress(buffer []byte) (int, netip.AddrPort, error
 	}
 }
 
+func (p *UDPEgressPool) publishMembersLocked() {
+	if len(p.members) == 0 {
+		p.state.Store(nil)
+		return
+	}
+	members := make([]*udpEgressMember, 0, len(p.members))
+	for _, member := range p.members {
+		members = append(members, member)
+	}
+	slices.SortFunc(members, func(firstMember, secondMember *udpEgressMember) int {
+		return secondMember.prefix.Bits() - firstMember.prefix.Bits()
+	})
+	p.state.Store(&members)
+}
+
 func (p *UDPEgressPool) rebuildLocked() {
 	if p.port == 0 {
 		return
 	}
 	specs := make(map[udpEgressSpec]struct{})
-	if !p.isExempt() {
+	if p.interfaceFinder != nil && (p.isExempt == nil || !p.isExempt()) {
 		for _, networkInterface := range p.interfaceFinder.Interfaces() {
 			if networkInterface.Flags&net.FlagUp == 0 ||
 				networkInterface.Flags&net.FlagLoopback != 0 ||
@@ -204,14 +235,22 @@ func (p *UDPEgressPool) rebuildLocked() {
 			}
 		}
 	}
+	var removed []*udpEgressMember
 	for spec, member := range p.members {
 		_, loaded := specs[spec]
 		if loaded {
 			continue
 		}
 		delete(p.members, spec)
-		member.conn.Close()
+		removed = append(removed, member)
 	}
+	if len(removed) > 0 {
+		p.publishMembersLocked()
+		for _, member := range removed {
+			member.close()
+		}
+	}
+	receiveDone := p.receiveDone
 	for spec := range specs {
 		_, loaded := p.members[spec]
 		if loaded {
@@ -219,29 +258,33 @@ func (p *UDPEgressPool) rebuildLocked() {
 		}
 		memberConn, err := p.listenMember(spec)
 		if err != nil {
-			p.logger.Warn(E.Cause(err, "listen egress member on ", spec.interfaceName, " (", spec.prefix.Addr(), ")"))
+			if p.logger != nil {
+				p.logger.Warn(E.Cause(err, "listen egress member on ", spec.interfaceName, " (", spec.prefix.Addr(), ")"))
+			}
 			continue
 		}
+		var cleanup func()
+		if p.onMemberCreated != nil {
+			cleanup, err = p.onMemberCreated(memberConn)
+			if err != nil {
+				_ = memberConn.Close()
+				if p.logger != nil {
+					p.logger.Warn(E.Cause(err, "register egress member on ", spec.interfaceName, " (", spec.prefix.Addr(), ")"))
+				}
+				continue
+			}
+		}
 		member := &udpEgressMember{
-			prefix: spec.prefix.Masked(),
-			conn:   memberConn,
+			prefix:  spec.prefix.Masked(),
+			conn:    memberConn,
+			cleanup: cleanup,
 		}
 		p.members[spec] = member
-		p.memberReaders.Add(1)
-		go p.readMember(member, p.receiveDone)
+		p.memberReaders.Go(func() {
+			p.readMember(member, receiveDone)
+		})
 	}
-	members := make([]*udpEgressMember, 0, len(p.members))
-	for _, member := range p.members {
-		members = append(members, member)
-	}
-	slices.SortFunc(members, func(firstMember, secondMember *udpEgressMember) int {
-		return secondMember.prefix.Bits() - firstMember.prefix.Bits()
-	})
-	if len(members) == 0 {
-		p.state.Store(nil)
-	} else {
-		p.state.Store(&members)
-	}
+	p.publishMembersLocked()
 }
 
 func (p *UDPEgressPool) listenMember(spec udpEgressSpec) (*net.UDPConn, error) {
@@ -266,7 +309,6 @@ func (p *UDPEgressPool) listenMember(spec udpEgressSpec) (*net.UDPConn, error) {
 }
 
 func (p *UDPEgressPool) readMember(member *udpEgressMember, doneChan <-chan struct{}) {
-	defer p.memberReaders.Done()
 	for {
 		buffer := buf.NewSize(udpEgressBufferSize)
 		dataLength, source, err := member.conn.ReadFromUDPAddrPort(buffer.FreeBytes())

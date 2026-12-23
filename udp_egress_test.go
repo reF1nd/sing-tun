@@ -1,15 +1,21 @@
 package tun
 
 import (
+	"bytes"
 	"errors"
 	"net"
 	"net/netip"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/sagernet/sing/common"
+	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/control"
 	"github.com/sagernet/sing/common/logger"
+	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/common/x/list"
 )
 
@@ -170,6 +176,74 @@ func TestUDPEgressConnMemberLifecycleErrorClosesSocket(t *testing.T) {
 		_ = seen.SetReadDeadline(udpEgressInterrupt)
 		if _, _, readErr := seen.ReadFromUDP(make([]byte, 1)); !errors.Is(readErr, net.ErrClosed) {
 			t.Fatalf("failed member socket was not closed: readErr=%v ctrlErr=%v", readErr, ctrlErr)
+		}
+	}
+}
+
+type gsoPolicy interface {
+	DisableGSO() bool
+}
+
+func TestUDPEgressConnDisableGSOPropagation(t *testing.T) {
+	listenCfg := net.ListenConfig{Control: control.ReuseAddr()}
+	rawAnchor, err := listenCfg.ListenPacket(t.Context(), "udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	anchor := rawAnchor.(*net.UDPConn)
+	conn := NewUDPEgressConn(anchor, UDPEgressOptions{
+		Logger:          logger.NOP(),
+		Network:         "udp4",
+		InterfaceFinder: &stubInterfaceFinder{},
+		DisableGSO:      true,
+	}).(*udpEgressConn)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	if !conn.DisableGSO() {
+		t.Fatal("expected udpEgressConn.DisableGSO() == true")
+	}
+	if runtime.GOOS == "linux" {
+		if policy, loaded := common.Cast[gsoPolicy](conn.anchor.writer); !loaded || !policy.DisableGSO() {
+			t.Fatalf("anchor batch writer did not retain DisableGSO policy: loaded=%v", loaded)
+		}
+	}
+
+	remove, err := conn.addMember(netip.MustParsePrefix("127.0.0.1/32"), control.ReuseAddr())
+	if err != nil {
+		t.Fatalf("addMember failed: %v", err)
+	}
+	t.Cleanup(remove)
+	members := conn.state.Load()
+	if members == nil || len(*members) != 1 {
+		t.Fatalf("expected 1 member, got %v", members)
+	}
+	if runtime.GOOS == "linux" {
+		if policy, loaded := common.Cast[gsoPolicy]((*members)[0].writer); !loaded || !policy.DisableGSO() {
+			t.Fatalf("member batch writer did not retain DisableGSO policy: loaded=%v", loaded)
+		}
+	}
+
+	// Verify batch writes through udpEgressConn deliver intact packets to loopback receiver.
+	receiver, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = receiver.Close() })
+	dest := M.SocksaddrFromNet(receiver.LocalAddr()).Unwrap()
+
+	buffers := []*buf.Buffer{buf.As([]byte("egress-gso-0")).ToOwned(), buf.As([]byte("egress-gso-1")).ToOwned()}
+	if err := conn.WritePacketBatch(buffers, []M.Socksaddr{dest, dest}); err != nil {
+		t.Fatalf("WritePacketBatch failed: %v", err)
+	}
+	_ = receiver.SetReadDeadline(time.Now().Add(5 * time.Second))
+	recvBuf := make([]byte, 64)
+	for i, want := range []string{"egress-gso-0", "egress-gso-1"} {
+		n, _, err := receiver.ReadFromUDP(recvBuf)
+		if err != nil {
+			t.Fatalf("ReadFromUDP %d failed: %v", i, err)
+		}
+		if !bytes.Equal(recvBuf[:n], []byte(want)) {
+			t.Fatalf("packet %d = %q, want %q", i, recvBuf[:n], want)
 		}
 	}
 }

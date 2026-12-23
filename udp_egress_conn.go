@@ -23,6 +23,7 @@ import (
 type udpEgressConn struct {
 	stop             func()
 	onMemberCreated  func(conn *net.UDPConn) (cleanup func(), err error)
+	disableGSO       bool
 	anchor           udpEgressMember
 	port             uint16
 	access           sync.Mutex
@@ -44,12 +45,28 @@ type udpEgressMember struct {
 	writer N.PacketBatchWriter
 }
 
+type udpConnWithoutGSO struct {
+	*bufio.ExtendedUDPConn
+}
+
+func (*udpConnWithoutGSO) DisableGSO() bool {
+	return true
+}
+
+func newUDPEgressBatchWriter(conn *net.UDPConn, disableGSO bool) N.PacketBatchWriter {
+	if disableGSO {
+		return bufio.NewPacketBatchWriter(&udpConnWithoutGSO{ExtendedUDPConn: &bufio.ExtendedUDPConn{UDPConn: conn}})
+	}
+	return bufio.NewPacketBatchWriter(bufio.NewPacketConn(conn))
+}
+
 func NewUDPEgressConn(anchor *net.UDPConn, options UDPEgressOptions) net.PacketConn {
 	c := &udpEgressConn{
 		onMemberCreated: options.OnMemberCreated,
+		disableGSO:      options.DisableGSO,
 		anchor: udpEgressMember{
 			conn:   anchor,
-			writer: bufio.NewPacketBatchWriter(bufio.NewPacketConn(anchor)),
+			writer: newUDPEgressBatchWriter(anchor, options.DisableGSO),
 		},
 		port:    anchor.LocalAddr().(*net.UDPAddr).AddrPort().Port(),
 		changed: make(chan struct{}, 1),
@@ -57,6 +74,10 @@ func NewUDPEgressConn(anchor *net.UDPConn, options UDPEgressOptions) net.PacketC
 	}
 	c.stop = WatchUDPEgress(options, c.addMember)
 	return c
+}
+
+func (c *udpEgressConn) DisableGSO() bool {
+	return c.disableGSO
 }
 
 func (c *udpEgressConn) lookup(destination netip.Addr) *udpEgressMember {
@@ -93,7 +114,7 @@ func (c *udpEgressConn) addMember(prefix netip.Prefix, memberControl control.Fun
 	member := &udpEgressMember{
 		prefix: prefix.Masked(),
 		conn:   udpConn,
-		writer: bufio.NewPacketBatchWriter(bufio.NewPacketConn(udpConn)),
+		writer: newUDPEgressBatchWriter(udpConn, c.disableGSO),
 	}
 	c.access.Lock()
 	defer c.access.Unlock()

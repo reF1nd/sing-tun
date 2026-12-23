@@ -20,6 +20,7 @@ type UDPEgressOptions struct {
 	InterfaceMonitor DefaultInterfaceMonitor
 	IsExempt         func() bool
 	OnMemberCreated  func(conn *net.UDPConn) (cleanup func(), err error)
+	DisableGSO       bool
 }
 
 type udpEgressSpec struct {

@@ -20,6 +20,7 @@ type UDPEgressOptions struct {
 	InterfaceFinder  control.InterfaceFinder
 	InterfaceMonitor DefaultInterfaceMonitor
 	IsExempt         func() bool
+	OnMemberCreated  func(conn *net.UDPConn) (cleanup func(), err error)
 }
 
 type udpEgressSpec struct {
@@ -40,14 +41,19 @@ type udpEgressWatcher struct {
 // WatchUDPEgress calls add for each eligible local prefix. The returned
 // function removes that member. Stopping the watch removes all members.
 func WatchUDPEgress(options UDPEgressOptions, add func(interfaceIndex int, prefix netip.Prefix, control control.Func) (remove func(), err error)) (stop func()) {
+	if options.InterfaceFinder == nil {
+		return func() {}
+	}
 	w := &udpEgressWatcher{
 		options:              options,
 		anchorInterfaceIndex: -1,
 		add:                  add,
 		members:              make(map[udpEgressSpec]func()),
 	}
-	if defaultInterface := options.InterfaceMonitor.DefaultInterface(); defaultInterface != nil {
-		w.anchorInterfaceIndex = defaultInterface.Index
+	if options.InterfaceMonitor != nil {
+		if defaultInterface := options.InterfaceMonitor.DefaultInterface(); defaultInterface != nil {
+			w.anchorInterfaceIndex = defaultInterface.Index
+		}
 	}
 	w.finderElement = options.InterfaceFinder.RegisterInterfaceUpdateCallback(w.updateInterfaces)
 	w.updateInterfaces(nil)
@@ -74,8 +80,11 @@ func (w *udpEgressWatcher) updateInterfaces(_ []control.Interface) {
 		return
 	}
 	specs := make(map[udpEgressSpec]struct{})
-	if !w.options.IsExempt() {
-		excluded := w.options.InterfaceMonitor.MyInterfaces()
+	if w.options.IsExempt == nil || !w.options.IsExempt() {
+		var excluded []string
+		if w.options.InterfaceMonitor != nil {
+			excluded = w.options.InterfaceMonitor.MyInterfaces()
+		}
 		for _, networkInterface := range w.options.InterfaceFinder.Interfaces() {
 			if networkInterface.Flags&net.FlagUp == 0 ||
 				networkInterface.Flags&net.FlagLoopback != 0 ||

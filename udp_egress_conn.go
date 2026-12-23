@@ -22,6 +22,7 @@ import (
 
 type udpEgressConn struct {
 	stop             func()
+	onMemberCreated  func(conn *net.UDPConn) (cleanup func(), err error)
 	anchor           udpEgressMember
 	port             uint16
 	access           sync.Mutex
@@ -45,6 +46,7 @@ type udpEgressMember struct {
 
 func NewUDPEgressConn(anchor *net.UDPConn, options UDPEgressOptions) net.PacketConn {
 	c := &udpEgressConn{
+		onMemberCreated: options.OnMemberCreated,
 		anchor: udpEgressMember{
 			conn:   anchor,
 			writer: bufio.NewPacketBatchWriter(bufio.NewPacketConn(anchor)),
@@ -79,10 +81,19 @@ func (c *udpEgressConn) addMember(prefix netip.Prefix, memberControl control.Fun
 	if err != nil {
 		return nil, err
 	}
+	udpConn := packetConn.(*net.UDPConn)
+	var cleanup func()
+	if c.onMemberCreated != nil {
+		cleanup, err = c.onMemberCreated(udpConn)
+		if err != nil {
+			_ = udpConn.Close()
+			return nil, err
+		}
+	}
 	member := &udpEgressMember{
 		prefix: prefix.Masked(),
-		conn:   packetConn.(*net.UDPConn),
-		writer: bufio.NewPacketBatchWriter(bufio.NewPacketConn(packetConn)),
+		conn:   udpConn,
+		writer: bufio.NewPacketBatchWriter(bufio.NewPacketConn(udpConn)),
 	}
 	c.access.Lock()
 	defer c.access.Unlock()
@@ -100,10 +111,13 @@ func (c *udpEgressConn) addMember(prefix netip.Prefix, memberControl control.Fun
 	}
 	return func() {
 		c.access.Lock()
-		defer c.access.Unlock()
 		members := slices.Clone(*c.state.Load())
 		index := slices.Index(members, member)
 		c.setMembers(slices.Delete(members, index, index+1))
+		c.access.Unlock()
+		if cleanup != nil {
+			cleanup()
+		}
 		member.conn.Close()
 	}, nil
 }
